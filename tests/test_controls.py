@@ -1,6 +1,6 @@
 import unittest
 import numpy as np
-from controls import Controls, two_fingers_up
+from controls import Controls, index_up, thumb_up
 from earth import Earth, compose
 
 def hand(x,y=.5,pinch=True):
@@ -11,12 +11,23 @@ def hand(x,y=.5,pinch=True):
 
 def fingers(x=.7):
     p=hand(x,pinch=False)
-    p[4,:2]=[x-.1,.5]
-    p[6,:2]=[x,.40];p[8,:2]=[x,.25]
-    p[10,:2]=[x+.03,.40];p[12,:2]=[x+.03,.23]
-    for tip,joint in [(16,14),(20,18)]:
+    p[2,:2]=[x-.04,.46]
+    p[3,:2]=[x-.05,.38]
+    p[4,:2]=[x-.06,.27]
+    for tip,joint in [(8,6),(12,10),(16,14),(20,18)]:
         p[joint,:2]=[x,.43];p[tip,:2]=[x,.54]
     return p
+
+def index_pose(x=.7, y=.5):
+    p = hand(x, y=y, pinch=False)
+    p[4, :2] = [x - .1, y]
+    p[6, :2] = [x, y - .10]
+    p[8, :2] = [x, y - .25]
+    for tip, joint in [(12, 10), (16, 14), (20, 18)]:
+        p[joint, :2] = [x, y - .07]
+        p[tip, :2] = [x, y + .04]
+    return p
+
 
 def pair(distance):
     return {'Left':hand(.5-distance/2),'Right':hand(.5+distance/2)}
@@ -38,12 +49,11 @@ class Tests(unittest.TestCase):
         self.assertGreater(c.diameter,size)
         size=c.diameter;c.update(pair(.2),1);self.assertLess(c.diameter,size)
 
-    def test_two_raised_fingers_allow_spacing_and_relaxed_other_fingers(self):
-        p=fingers();self.assertTrue(two_fingers_up(p,1))
-        p[12]=[.73,.54,0];self.assertFalse(two_fingers_up(p,1))
-        p=fingers();p[12,0]+=.15;self.assertTrue(two_fingers_up(p,1))
-        p=fingers();p[16,1]=.2;self.assertTrue(two_fingers_up(p,1))
-        p=fingers();p[:,1]=1-p[:,1];self.assertFalse(two_fingers_up(p,1))
+    def test_thumb_up_allows_relaxed_other_fingers(self):
+        p=fingers();self.assertTrue(thumb_up(p,1))
+        p[4]=[.64,.54,0];self.assertFalse(thumb_up(p,1))
+        p=fingers();p[8,1]=.2;self.assertTrue(thumb_up(p,1))
+        p=fingers();p[:,1]=1-p[:,1];self.assertFalse(thumb_up(p,1))
 
     def swipe(self,c=None,fps=30,duration=.4,pincher='Left',pointer='Right'):
         c=self.summon() if c is None else c
@@ -129,6 +139,40 @@ class Tests(unittest.TestCase):
         held_speed=a.spin_speed
         a.update({'Left':hand(.3),'Right':fingers(.2)},1,now=a.last_time+.1)
         self.assertEqual(a.spin_speed,held_speed)
+
+    def test_spin_right_and_vertical_tilt(self):
+        c = self.summon()
+        start = c.last_time + .1
+        for i in range(13):
+            p = fingers(.2 + .3 * i / 12)
+            p[:, 1] -= .2 * i / 12
+            c.update({'Left': hand(.3), 'Right': p}, 1, now=start + i / 30)
+        self.assertGreater(c.yaw, 0)
+        self.assertGreater(c.spin_speed, 0)
+        self.assertLess(c.pitch, .12)
+        self.assertLess(c.pitch_speed, 0)
+        c.update({}, 1, now=c.last_time + 60)
+        self.assertEqual(c.spin_speed, 0)
+        self.assertEqual(c.pitch_speed, 0)
+
+    def test_index_up_zoom_in_and_out_and_render(self):
+        self.assertTrue(index_up(index_pose(), 1))
+        self.assertFalse(index_up(fingers(), 1))
+        c = self.summon()
+        start = c.last_time + .1
+        for i in range(6):
+            c.update({'Left': hand(.3), 'Right': index_pose(.7, .6 - .03 * i)}, 1, now=start + i / 30)
+        self.assertGreater(c.zoom, 1.0)
+        zoomed = c.zoom
+        for i in range(6):
+            c.update({'Left': hand(.3), 'Right': index_pose(.7, .45 + .03 * i)}, 1, now=c.last_time + 1 / 30)
+        self.assertLess(c.zoom, zoomed)
+        self.assertGreaterEqual(c.zoom, 1.0)
+        renderer = Earth()
+        bg = np.zeros((360, 640, 3), dtype=np.uint8)
+        normal = renderer.render(bg, 0.0, 0.12, np.array([.5, .5]), .4, zoom=1.0)
+        zoomed_img = renderer.render(bg, 0.0, 0.12, np.array([.5, .5]), .4, zoom=2.5)
+        self.assertFalse(np.array_equal(normal, zoomed_img))
 
     def test_only_sphere_changes_camera(self):
         renderer=Earth();c=Controls()

@@ -20,22 +20,29 @@ class Earth:
             raise RuntimeError('Missing assets/earth.jpg. Restore the Earth texture.')
         # Fixed-resolution geometry keeps rendering cost independent of zoom.
         axis=np.linspace(-1,1,640,dtype=np.float32)
-        x,y=np.meshgrid(axis,axis)
-        r2=x*x+y*y
+        self.x,self.y=np.meshgrid(axis,axis)
+        r2=self.x*self.x+self.y*self.y
         self.mask=(r2<=1).astype(np.float32)
         z=np.sqrt(np.maximum(0,1-r2))
-        self.normals=np.stack([x,-y,z],axis=-1)
+        self.normals=np.stack([self.x,-self.y,z],axis=-1)
         light=np.array([-0.6,0.35,0.72])
         light/=np.linalg.norm(light)
         self.shade=(.12+.88*np.clip(self.normals@light,0,1))[...,None]
         self.rim=((1-z)**3)[...,None]
 
-    def render(self,background,yaw,pitch,center,diameter):
+    def render(self,background,yaw,pitch,center,diameter,zoom=1.0):
         height,width = background.shape[:2]
         cy,sy=np.cos(yaw),np.sin(yaw)
         cp,sp=np.cos(pitch),np.sin(pitch)
         rotation=np.array([[cy,sy*sp,sy*cp],[0,cp,-sp],[-sy,cy*sp,cy*cp]],dtype=np.float32)
-        n=self.normals@rotation
+        if zoom > 1.0:
+            sx = self.x / zoom
+            sy = self.y / zoom
+            sz = np.sqrt(np.maximum(0.0, 1.0 - sx*sx - sy*sy))
+            normals = np.stack([sx, -sy, sz], axis=-1)
+        else:
+            normals = self.normals
+        n=normals@rotation
         th,tw=self.texture.shape[:2]
         u=((np.arctan2(n[:,:,0],n[:,:,2])/(2*np.pi)+.5)*(tw-1)).astype(np.float32)
         v=((.5-np.arcsin(np.clip(n[:,:,1],-1,1))/np.pi)*(th-1)).astype(np.float32)
@@ -63,7 +70,7 @@ def draw_hands(frame, hands, pinching):
 
 
 def compose(renderer,control,background,hands=None):
-    frame=(renderer.render(background,control.yaw,control.pitch,control.center,control.diameter)
+    frame=(renderer.render(background,control.yaw,control.pitch,control.center,control.diameter,control.zoom)
            if control.visible else background.copy())
     # Tracking stays visible even where the globe overlaps a hand.
     if hands:
@@ -93,8 +100,8 @@ def main():
         cv2.namedWindow('Earth', cv2.WINDOW_NORMAL)
         cv2.resizeWindow('Earth', 1280, 720)
         print('Join both pinches, then pull apart to create Earth. Two pinches: move/resize.')
-        print('Pinch + two fingers up: spin. Swipe left to set speed. Two pinches: catch.')
-        print('R: reset. Q / Escape: quit. F: fullscreen.')
+        print('Pinch + thumb up: spin any direction. Pinch + index up: zoom in/out.')
+        print('R: reset. Q / Escape: quit. F: fullscreen. +/-: zoom.')
         stamp = 0
         fullscreen = False
         while True:
@@ -109,6 +116,10 @@ def main():
                 break
             if key in (ord('r'), ord('R')):
                 control.reset()
+            if key in (ord('+'), ord('=')):
+                control.zoom = min(6.0, control.zoom * 1.2)
+            if key in (ord('-'), ord('_')):
+                control.zoom = max(1.0, control.zoom / 1.2)
             if key in (ord('f'), ord('F')):
                 fullscreen = not fullscreen
                 cv2.setWindowProperty('Earth', cv2.WND_PROP_FULLSCREEN,

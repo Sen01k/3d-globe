@@ -27,14 +27,29 @@ def detect_pinches(hands, aspect, pinching):
     return active, current
 
 
-def two_fingers_up(points, aspect):
+MIN_ZOOM = 1.0
+MAX_ZOOM = 6.0
+ZOOM_GAIN = 4.0
+
+
+def thumb_up(points, aspect):
     p = np.asarray(points)[:, :2] * [aspect, 1]
     palm = palm_size(p)
-    return all(
-        np.linalg.norm(p[tip] - p[0]) > 1.08 * np.linalg.norm(p[joint] - p[0])
-        and p[tip, 1] < p[joint, 1] - .03 * palm
-        for tip, joint in ((8, 6), (12, 10))
+    return (
+        np.linalg.norm(p[4] - p[0]) > 1.08 * np.linalg.norm(p[3] - p[0])
+        and p[4, 1] < p[3, 1] - .03 * palm
     )
+
+
+def index_up(points, aspect):
+    p = np.asarray(points)[:, :2] * [aspect, 1]
+    palm = palm_size(p)
+    index_extended = (
+        np.linalg.norm(p[8] - p[0]) > 1.08 * np.linalg.norm(p[6] - p[0])
+        and p[8, 1] < p[6, 1] - .03 * palm
+    )
+    middle_down = p[12, 1] > p[10, 1]
+    return index_extended and middle_down and not thumb_up(points, aspect)
 
 
 class Controls:
@@ -47,16 +62,19 @@ class Controls:
         self.yaw, self.pitch = 0.0, 0.12
         self.center = np.array([.5, .5])
         self.diameter = .25
+        self.zoom = MIN_ZOOM
         self.pinching = {}
         self.last_time = None
         self.spin_speed = 0.0
+        self.pitch_speed = 0.0
         self.swipe_anchor = None
+        self.zoom_anchor = None
         self.last_pose_time = -float("inf")
         self.pose_pincher = None
 
     @property
     def spinning(self):
-        return self.spin_speed < 0
+        return self.spin_speed != 0 or self.pitch_speed != 0
 
     def update(self, hands, aspect=16/9, now=None):
         now = time.perf_counter() if now is None else now
@@ -68,12 +86,15 @@ class Controls:
             return
         self.armed = False
         self._update_spin(hands, active, aspect, now, dt)
+        self._update_zoom(hands, active, aspect, dt)
 
     def _update_globe(self, active, aspect):
         self.spin_speed = 0.0
+        self.pitch_speed = 0.0
         self.last_pose_time = -float("inf")
         self.pose_pincher = None
         self.swipe_anchor = None
+        self.zoom_anchor = None
         a,b = active.values()
         distance = float(np.linalg.norm((a-b)*[aspect,1]))
         if not self.visible:
@@ -87,33 +108,49 @@ class Controls:
             self.center += ((a+b)/2-self.center)*.35
             self.diameter += (distance*.85-self.diameter)*.35
 
-    def coast(self, dt):
-        speed = abs(self.spin_speed)
+    @staticmethod
+    def _coast_axis(angle, speed_val, dt):
+        speed = abs(speed_val)
         if speed == 0 or dt <= 0:
-            return
+            return angle, speed_val
+        sign = 1.0 if speed_val > 0 else -1.0
         offset = SPIN_FRICTION/SPIN_DRAG
         stop_time = np.log1p(speed/offset)/SPIN_DRAG
         elapsed = min(dt, stop_time)
         decay = np.exp(-SPIN_DRAG*elapsed)
-        self.yaw -= (speed+offset)*(1-decay)/SPIN_DRAG-offset*elapsed
-        self.spin_speed = 0.0 if dt >= stop_time else -((speed+offset)*decay-offset)
+        angle += sign * ((speed+offset)*(1-decay)/SPIN_DRAG-offset*elapsed)
+        new_speed = 0.0 if dt >= stop_time else sign * ((speed+offset)*decay-offset)
+        return angle, new_speed
+
+    def coast(self, dt):
+        self.yaw, self.spin_speed = self._coast_axis(self.yaw, self.spin_speed, dt)
+        pitch, self.pitch_speed = self._coast_axis(self.pitch, self.pitch_speed, dt)
+        self.pitch = float(np.clip(pitch, -1.45, 1.45))
 
     def _update_spin(self, hands, active, aspect, now, dt):
         pointer = next((label for label,p in hands.items()
-                        if label not in active and two_fingers_up(p,aspect)),None)
+                        if label not in active and thumb_up(p,aspect)),None)
         swipe_speed = None
+        tilt_speed = None
         valid_pose = self.visible and len(active) == 1 and pointer is not None
         if valid_pose:
             self.last_pose_time = now
             self.pose_pincher = next(iter(active))
-            x = float(np.asarray(hands[pointer])[[8,12],0].mean())*aspect
+            x = float(hands[pointer][4,0])*aspect
+            y = float(hands[pointer][4,1])
             if self.swipe_anchor is not None and self.swipe_anchor[0] == pointer:
                 dx = x-self.swipe_anchor[1]
-                if 0 < dt <= .15 and -.15 < dx < 0:
-                    velocity = dx/dt
-                    if velocity < -.08:
-                        swipe_speed = max(-MAX_SPIN_SPEED, SWIPE_GAIN*velocity)
-            self.swipe_anchor = (pointer,x)
+                dy = y-self.swipe_anchor[2]
+                if 0 < dt <= .15:
+                    if 0 < abs(dx) < .15:
+                        vx = dx/dt
+                        if abs(vx) > .08:
+                            swipe_speed = float(np.clip(SWIPE_GAIN*vx, -MAX_SPIN_SPEED, MAX_SPIN_SPEED))
+                    if 0 < abs(dy) < .15:
+                        vy = dy/dt
+                        if abs(vy) > .08:
+                            tilt_speed = float(np.clip(SWIPE_GAIN*vy, -MAX_SPIN_SPEED, MAX_SPIN_SPEED))
+            self.swipe_anchor = (pointer,x,y)
         else:
             self.swipe_anchor = None
         if self.visible:
@@ -122,8 +159,25 @@ class Controls:
             if sustain:
                 if swipe_speed is not None:
                     self.spin_speed = swipe_speed
-                elif abs(self.spin_speed) < .08:
+                elif tilt_speed is None and abs(self.spin_speed) < .08 and abs(self.pitch_speed) < .08:
                     self.spin_speed = DEFAULT_SPIN_SPEED
-                self.yaw += self.spin_speed*min(dt,.15)
+                if tilt_speed is not None:
+                    self.pitch_speed = tilt_speed
+                step = min(dt,.15)
+                self.yaw += self.spin_speed*step
+                self.pitch = float(np.clip(self.pitch + self.pitch_speed*step, -1.45, 1.45))
             else:
                 self.coast(dt)
+
+    def _update_zoom(self, hands, active, aspect, dt):
+        zoomer = next((label for label,p in hands.items()
+                       if label not in active and index_up(p,aspect)),None)
+        if self.visible and len(active) == 1 and zoomer is not None:
+            y = float(hands[zoomer][8,1])
+            if self.zoom_anchor is not None and self.zoom_anchor[0] == zoomer:
+                dy = y-self.zoom_anchor[1]
+                if 0 < dt <= .15 and abs(dy) < .15:
+                    self.zoom = float(np.clip(self.zoom * np.exp(-dy * ZOOM_GAIN), MIN_ZOOM, MAX_ZOOM))
+            self.zoom_anchor = (zoomer, y)
+        else:
+            self.zoom_anchor = None
